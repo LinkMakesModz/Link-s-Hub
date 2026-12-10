@@ -169,12 +169,45 @@ local function main()
     local killBusy = false
     local lastKill = 0
 
+    -- a dead body is not a character: Player.Character stays set while the
+    -- corpse is on the ground, so every action needs a health check first
+    local function getHumanoid(character)
+        return character and character:FindFirstChildOfClass("Humanoid")
+    end
+
+    local function isAliveCharacter(character)
+        local humanoid = getHumanoid(character)
+        return character ~= nil
+            and character.Parent ~= nil
+            and humanoid ~= nil
+            and humanoid.Health > 0
+    end
+
     local function GetCharacter()
-        return localPlayer.Character or localPlayer.CharacterAdded:Wait()
+        local character = localPlayer.Character
+        if isAliveCharacter(character) then
+            return character
+        end
+
+        local deadline = os.clock() + 10
+        while os.clock() < deadline do
+            task.wait(0.1)
+            character = localPlayer.Character
+            if isAliveCharacter(character) then
+                return character
+            end
+        end
+
+        return nil
     end
 
     local function Teleport(position)
-        GetCharacter():PivotTo(CFrame.new(position))
+        local character = GetCharacter()
+        if not character then
+            return false
+        end
+        character:PivotTo(CFrame.new(position))
+        return true
     end
 
     local function GetBackpack()
@@ -183,32 +216,54 @@ local function main()
 
     local function GotoCrimGuns()
         local character = GetCharacter()
-        local root = character:FindFirstChild("HumanoidRootPart")
-        if root then
-            root.CFrame = CFrame.new(CriminalGunsPOS)
+        if not character then
+            return false
         end
+        local root = character:FindFirstChild("HumanoidRootPart")
+        if not root then
+            return false
+        end
+        root.CFrame = CFrame.new(CriminalGunsPOS)
+        return true
     end
 
     local function ReturnToOriginalPosition(callback)
         local character = GetCharacter()
+        if not character then
+            warn("[WM] no living character")
+            return false
+        end
+
         local originalPivot = character:GetPivot()
 
         GotoCrimGuns()
         task.wait(0.5)
 
-        local okCallback, err = pcall(callback)
+        -- died on the way to the giver: do not run the callback on a corpse
+        if not isAliveCharacter(character) then
+            warn("[WM] died before pickup")
+            return false
+        end
+
+        local ok, err = pcall(callback)
 
         task.wait(0.2)
-        if character.Parent then
-            character:PivotTo(originalPivot)
+        local current = localPlayer.Character
+        if isAliveCharacter(current) then
+            current:PivotTo(originalPivot)
         end
 
-        if not okCallback then
-            warn("return callback failed: " .. tostring(err))
+        if not ok then
+            warn("[WM] return callback failed: " .. tostring(err))
         end
+
+        return ok
     end
 
     local function CriminalAK47()
+        if not CriminalAKMesh or not CriminalAKMesh:IsDescendantOf(workspace) then
+            CriminalAKMesh = findMesh("Meshes/AK47_7")
+        end
         if not CriminalAKMesh or not InteractWithItem then
             return
         end
@@ -216,6 +271,9 @@ local function main()
     end
 
     local function CriminalRemington870()
+        if not CriminalR870Mesh or not CriminalR870Mesh:IsDescendantOf(workspace) then
+            CriminalR870Mesh = findMesh("Meshes/r870_2")
+        end
         if not CriminalR870Mesh or not InteractWithItem then
             return
         end
@@ -267,11 +325,21 @@ local function main()
     end
 
     local function grantWeapon(giver, weaponName)
+        -- the giver can be destroyed by a map rebuild, so look it up again
+        if not giver or not giver.Parent then
+            giver = findGiver(weaponName)
+        end
         if not giver then
+            warn("[WM] giver not found: " .. tostring(weaponName))
             return false
         end
 
         local character = GetCharacter()
+        if not character then
+            warn("[WM] no living character")
+            return false
+        end
+
         local torso = character:FindFirstChild("Torso")
         if not torso then
             warn("torso missing. R6 required.")
@@ -290,6 +358,10 @@ local function main()
 
         local got = false
         for _ = 1, PICKUP_TRIES do
+            if not isAliveCharacter(character) then
+                warn("[WM] died during pickup")
+                return false
+            end
             pulseTouch(giver, torso)
             if hasTool(weaponName) then
                 got = true
@@ -591,7 +663,7 @@ local function main()
     local AIM = {
         UpdateRate = 0.10,
         FireRate = 0.06,
-        MaxRange = 900,
+        MaxRange = 2500,
         RequireVisibility = false,
         AimPart = "Head",
         -- "closest" = nearest player, "health" = lowest HP player
@@ -937,7 +1009,8 @@ local function main()
 
         local function burst(tool, count, delay)
             for _ = 1, count do
-                if not isAlive(targetCharacter) then
+                -- stop the burst when the target dies, or when you die
+                if not isAlive(targetCharacter) or not isAliveCharacter(localPlayer.Character) then
                     return
                 end
                 local part = targetCharacter:FindFirstChild(AIM.AimPart)
@@ -1164,7 +1237,19 @@ local function main()
         end
     end
 
-    RunService.Heartbeat:Connect(function()
+    -- one loop only: a second run of this script disconnects the old loop
+    if env.__pl_weapon_manager_heartbeat then
+        pcall(function()
+            env.__pl_weapon_manager_heartbeat:Disconnect()
+        end)
+    end
+
+    env.__pl_weapon_manager_heartbeat = RunService.Heartbeat:Connect(function()
+        -- the corpse keeps Player.Character set, so nothing runs while you are dead
+        if not isAliveCharacter(localPlayer.Character) then
+            return
+        end
+
         autoReloadStep()
 
         if not autoAimEnabled then
@@ -1217,15 +1302,32 @@ local function main()
         lastAimFire = now
     end)
 
-    localPlayer.CharacterAdded:Connect(function()
+    local function resetCombatState()
         shotCount = 0
         reloadBusy = false
-        lastCycle = 0
-        currentTarget = nil
-        lastGunName = nil
         killBusy = false
         lastKill = 0
-    end)
+        lastCycle = 0
+        lastReload = 0
+        currentTarget = nil
+        lastGunName = nil
+    end
+
+    local function watchCharacter(character)
+        resetCombatState()
+
+        local humanoid = character:WaitForChild("Humanoid", 10)
+        if humanoid then
+            humanoid.Died:Connect(function()
+                resetCombatState()
+            end)
+        end
+    end
+
+    localPlayer.CharacterAdded:Connect(watchCharacter)
+    if localPlayer.Character then
+        task.spawn(watchCharacter, localPlayer.Character)
+    end
 
     General:AddToggle("SilhouetteESP", {
         Text = "Silhouette ESP",
@@ -1285,9 +1387,9 @@ local function main()
 
     AimSettings:AddSlider("AimRange", {
         Text = "Max Aim Distance",
-        Default = 900,
+        Default = 2500,
         Min = 50,
-        Max = 2500,
+        Max = 6000,
         Rounding = 0,
         Suffix = " studs",
         Callback = function(value)
