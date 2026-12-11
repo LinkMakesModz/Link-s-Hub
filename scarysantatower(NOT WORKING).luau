@@ -21,7 +21,7 @@ local Running = false
 -- WINDOW
 local Window = Library:CreateWindow({
     Title = "Win Autofarm",
-    Subtitle = "Reward Automation",
+    Subtitle = "By LinkMakesMods",
     Size = UDim2.fromOffset(500, 400),
     Center = true,
     AutoShow = true,
